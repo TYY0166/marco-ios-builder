@@ -58,6 +58,11 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           echo "Toolchain ready"
       - name: Fetch verified iOS native runtime inputs
+        env:
+          # 只为给 gh CLI 提额，避免 runner 共享出口 IP 触发匿名 API 限流(403)；
+          # 用本仓库自带的 github.token，不引入任何 PAT，权限仍仅限本仓库。
+          GH_TOKEN: ${{ github.token }}
+          GH_NO_UPDATE_NOTIFIER: "1"
         run: |
           python3 - <<'PY'
           import hashlib, shutil, urllib.request
