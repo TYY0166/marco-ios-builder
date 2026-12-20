@@ -1,26 +1,33 @@
-name: Build iOS IPA (private source)
+name: iOS Build Runner
 
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source branch/tag in the private repository'
+        required: false
+        default: 'tyymovie'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build iOS & iPadOS IPA (Xcode 26)
+    name: Build iOS IPA
     runs-on: macos-26
     timeout-minutes: 90
     env:
       MARCOMOVIE_IOS_MIN_TARGET: "15.0"
+      SOURCE_REPO: tyy-ai-apps/marco-movie
     steps:
       - name: Checkout private source
         uses: actions/checkout@v4
         with:
-          repository: tyy-ai-apps/marco-movie
-          ref: tyymovie
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
           token: ${{ secrets.MARCO_PAT }}
           fetch-depth: 1
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -48,7 +55,7 @@ jobs:
           xcodebuild -version
           SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "iPhoneOS SDK: $SDK_VERSION"
-      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+      - name: Fetch verified iOS native runtime inputs
         env:
           GH_TOKEN: ${{ secrets.MARCO_PAT }}
         run: |
@@ -123,7 +130,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             build > ios/build-ios.log 2>&1; then
-            tail -n 200 ios/build-ios.log >&2
+            echo "BUILD_FAILED: see private build log artifact"
+            tail -n 25 ios/build-ios.log >&2
             exit 1
           fi
           APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
@@ -139,23 +147,32 @@ jobs:
             IPA_NAME="$NEW_NAME"
           fi
           (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
-          cat "ios/dist/$IPA_NAME.sha256"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TYYMovie-iOS-IPA
-          if-no-files-found: error
-          path: |
-            ios/dist/TYYMovie-*-ios26-unsigned.ipa
-            ios/dist/TYYMovie-*-ios26-unsigned.ipa.sha256
-      - name: Retain iOS build diagnostics on failure
+          echo "IPA_OK $IPA_NAME"
+      - name: Publish IPA to private release
+        env:
+          GH_TOKEN: ${{ secrets.MARCO_PAT }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          TAG="ios-v$VERSION"
+          if ! gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$SOURCE_REPO" --title "iOS $VERSION" --notes "auto-published by build runner"
+          fi
+          gh release upload "$TAG" ios/dist/*.ipa ios/dist/*.sha256 --repo "$SOURCE_REPO" --clobber
+          echo "PUBLISHED $TAG"
+
+      - name: Archive build log to private release (failure only)
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iOS-Xcode-26-build-diagnostics
-          retention-days: 7
-          if-no-files-found: ignore
-          path: |
-            ios/build-ios.log
-            ios/Stage/python-runtime/crypto-logs/*.log
-            ios/Stage/python-runtime/lxml-logs/*.log
-            ios/Stage/python-runtime/lxml-logs/*.json
+        env:
+          GH_TOKEN: ${{ secrets.MARCO_PAT }}
+        run: |
+          set -euo pipefail
+          TAG="build-logs"
+          if ! gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$SOURCE_REPO" --title "CI build logs" --notes "auto"
+          fi
+          if [ -f ios/build-ios.log ]; then
+            cp ios/build-ios.log "build-ios-run${{ github.run_number }}.log"
+            gh release upload "$TAG" "build-ios-run${{ github.run_number }}.log" --repo "$SOURCE_REPO" --clobber
+            echo "LOG_UPLOADED"
+          fi
