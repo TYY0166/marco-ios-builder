@@ -1,0 +1,161 @@
+name: Build iOS IPA (private source)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build iOS & iPadOS IPA (Xcode 26)
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MARCOMOVIE_IOS_MIN_TARGET: "15.0"
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: tyy-ai-apps/marco-movie
+          ref: tyymovie
+          token: ${{ secrets.MARCO_PAT }}
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Select installed Xcode toolchain
+        env:
+          XCODE_MAJOR: "26"
+        run: |
+          SELECTED=""
+          while IFS= read -r candidate; do
+            developer_dir="$candidate/Contents/Developer"
+            if [[ ! -x "$developer_dir/usr/bin/xcodebuild" ]]; then
+              continue
+            fi
+            version=$(DEVELOPER_DIR="$developer_dir" xcodebuild -version | head -n 1)
+            case "$version" in
+              "Xcode $XCODE_MAJOR"|"Xcode $XCODE_MAJOR."*) SELECTED="$developer_dir" ;;
+            esac
+          done < <(printf '%s\n' /Applications/Xcode.app; printf '%s\n' /Applications/Xcode_"${XCODE_MAJOR}"*.app | sort -V)
+          if [[ -z "$SELECTED" ]]; then
+            echo "Xcode $XCODE_MAJOR is required on this runner." >&2
+            exit 1
+          fi
+          export DEVELOPER_DIR="$SELECTED"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK_VERSION"
+      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+        env:
+          GH_TOKEN: ${{ secrets.MARCO_PAT }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
+          from scripts.prepare_catpaw_runtime import ASSETS
+          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
+              parts = urlsplit(url).path.strip('/').split('/')
+              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
+                  raise ValueError('Expected a pinned GitHub release asset')
+              folder.mkdir(parents=True, exist_ok=True)
+              target = folder / parts[-1]
+              if not target.exists():
+                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
+                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                  raise ValueError('Runtime asset SHA-256 mismatch')
+          PY
+          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
+      - name: Identify iOS Python stage inputs and toolchain
+        id: ios-python-cache-key
+        run: |
+          python3 -m unittest scripts.test_ios_runtime_cache
+          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
+      - name: Restore exact iOS Python stage
+        id: ios-python-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Prepare verified iOS Python stage
+        env:
+          GH_TOKEN: ${{ secrets.MARCO_PAT }}
+        run: |
+          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
+          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
+      - name: Save verified iOS Python stage
+        if: steps.ios-python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Stage CatPaw NodeMobile
+        run: python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
+      - name: Build and verify the iOS IPA
+        env:
+          PACKAGE_NAME: ios26
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          IPA_NAME="MarcoMovie-$VERSION-$PACKAGE_NAME-unsigned.ipa"
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
+          runtime_args=(
+            --sdk iphoneos
+            --python-stage-dir ios/Stage/python-runtime
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+          )
+          python3 ios/prepare_ios.py --min-ios 15.0 "${runtime_args[@]}"
+          if ! xcodebuild \
+            -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
+            -scheme MarcoMovieIOS \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ios/DerivedData \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build > ios/build-ios.log 2>&1; then
+            tail -n 200 ios/build-ios.log >&2
+            exit 1
+          fi
+          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
+          python3 ios/prepare_ios.py --embed-runtimes --app "$APP_PATH" "${runtime_args[@]}"
+          python3 ios/patch_ios_ipa.py "$APP_PATH" \
+            --min-ios 15.0 \
+            --expected-version "$VERSION" \
+            --expected-build "$BUILD_NUM" \
+            --ipa "ios/dist/$IPA_NAME"
+          NEW_NAME=$(printf '%s' "$IPA_NAME" | sed 's/^MarcoMovie-/TYYMovie-/')
+          if [ "$NEW_NAME" != "$IPA_NAME" ]; then
+            mv "ios/dist/$IPA_NAME" "ios/dist/$NEW_NAME"
+            IPA_NAME="$NEW_NAME"
+          fi
+          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          cat "ios/dist/$IPA_NAME.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TYYMovie-iOS-IPA
+          if-no-files-found: error
+          path: |
+            ios/dist/TYYMovie-*-ios26-unsigned.ipa
+            ios/dist/TYYMovie-*-ios26-unsigned.ipa.sha256
+      - name: Retain iOS build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Xcode-26-build-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ios/build-ios.log
+            ios/Stage/python-runtime/crypto-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.json
