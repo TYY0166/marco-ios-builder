@@ -7,6 +7,10 @@ on:
         description: 'Source branch/tag in the private repository'
         required: false
         default: 'tyymovie'
+      publish:
+        description: 'Publish the IPA to the private release'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -52,19 +56,25 @@ jobs:
           fi
           export DEVELOPER_DIR="$SELECTED"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          xcodebuild -version
-          SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
-          echo "iPhoneOS SDK: $SDK_VERSION"
+          echo "Toolchain ready"
       - name: Fetch verified iOS native runtime inputs
-        env:
-          GH_TOKEN: ${{ secrets.MARCO_PAT }}
         run: |
           python3 - <<'PY'
-          import hashlib, subprocess
+          import hashlib, shutil, urllib.request
           from pathlib import Path
           from urllib.parse import urlsplit
           from scripts.ios_cpython.run_cpython_probe import URL, SHA256
           from scripts.prepare_catpaw_runtime import ASSETS
+
+          def anonymous_download(url, target):
+              # 公开仓库的 release 资产本来就允许匿名下载；
+              # 不走 gh CLI，避免把 PAT 塞进这一步的环境里。
+              req = urllib.request.Request(url, headers={'User-Agent': 'tyy-build-runner'})
+              tmp = target.with_suffix(target.suffix + '.part')
+              with urllib.request.urlopen(req, timeout=180) as r, open(tmp, 'wb') as f:
+                  shutil.copyfileobj(r, f)
+              tmp.replace(target)
+
           for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
               parts = urlsplit(url).path.strip('/').split('/')
               if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
@@ -72,8 +82,7 @@ jobs:
               folder.mkdir(parents=True, exist_ok=True)
               target = folder / parts[-1]
               if not target.exists():
-                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
-                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+                  anonymous_download(url, target)
               if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
                   raise ValueError('Runtime asset SHA-256 mismatch')
           PY
@@ -90,8 +99,6 @@ jobs:
           path: ios/Stage/python-runtime
           key: ${{ steps.ios-python-cache-key.outputs.key }}
       - name: Prepare verified iOS Python stage
-        env:
-          GH_TOKEN: ${{ secrets.MARCO_PAT }}
         run: |
           python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
           python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
@@ -130,8 +137,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             build > ios/build-ios.log 2>&1; then
-            echo "BUILD_FAILED: see private build log artifact"
-            tail -n 25 ios/build-ios.log >&2
+            # 只报"失败了"，编译日志（可能带源码行）一律只进私有 build-logs Release
+            echo "BUILD_FAILED: details are in the private build-logs release only"
             exit 1
           fi
           APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
@@ -147,8 +154,9 @@ jobs:
             IPA_NAME="$NEW_NAME"
           fi
           (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
-          echo "IPA_OK $IPA_NAME"
+          echo "IPA_OK"
       - name: Publish IPA to private release
+        if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ secrets.MARCO_PAT }}
         run: |
@@ -159,7 +167,7 @@ jobs:
             gh release create "$TAG" --repo "$SOURCE_REPO" --title "iOS $VERSION" --notes "auto-published by build runner"
           fi
           gh release upload "$TAG" ios/dist/*.ipa ios/dist/*.sha256 --repo "$SOURCE_REPO" --clobber
-          echo "PUBLISHED $TAG"
+          echo "PUBLISHED"
 
       - name: Archive build log to private release (failure only)
         if: failure()
